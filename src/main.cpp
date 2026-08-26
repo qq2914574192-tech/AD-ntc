@@ -14,21 +14,35 @@
 #define OLED_ADDR 0x3C
 
 // ---- 加热器控制 ----
-#define HEATER_PIN       18         // 加热器控制引脚（已确认 GPIO18）
+#define HEATER_PIN       18         // 加热器控制引脚
 #define HEAT_DURATION_MS 10000UL    // 每次加热时长：10 秒
+
+// ---- 四路 ADC 采样 ----
+// 信号名      引脚      ESP32-S3 通道（全部为 ADC1）
+// ADC2-      GPIO2     ADC1_CH1
+// ADC2+      GPIO1     ADC1_CH0
+// ADC1-      GPIO7     ADC1_CH6
+// ADC1+      GPIO6     ADC1_CH5
+#define PIN_ADC2_MINUS  2
+#define PIN_ADC2_PLUS   1
+#define PIN_ADC1_MINUS  7
+#define PIN_ADC1_PLUS   6
+
+#define ADC_SAMPLE_INTERVAL_MS 100UL  // 采样周期 100ms -> 10Hz
+#define ADC_AVERAGE_COUNT      4      // 每引脚连续采样次数
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-bool        heating      = false;   // 是否正在加热
+bool         heating     = false;   // 是否正在加热
 unsigned long heatStartMs = 0;      // 本次加热开始时刻
-int         lastShownSec = -1;      // 上一次显示的剩余秒数（用于每秒刷新一次）
+int          lastShownSec = -1;     // 上一次 OLED 显示的剩余秒数
+unsigned long lastSampleMs = 0;     // 上一次 ADC 采样时刻
 
-// 刷新 OLED：remainingSec < 0 表示未加热（空闲），否则显示倒计时
+// 刷新 OLED：remainingSec < 0 表示空闲，否则显示倒计时
 void updateDisplay(int remainingSec) {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
 
-  // 第一行：加热状态
   display.setTextSize(1);
   display.setCursor(0, 0);
   display.print("Heater: ");
@@ -38,8 +52,6 @@ void updateDisplay(int remainingSec) {
     display.println("Send 'H' to heat");
   } else {
     display.println("ON");
-
-    // 第二行：大号倒计时
     display.setTextSize(2);
     display.setCursor(0, 24);
     display.print(remainingSec);
@@ -49,12 +61,40 @@ void updateDisplay(int remainingSec) {
   display.display();
 }
 
+// 读取某引脚毫伏值：连续采样 N 次取平均
+uint32_t readAvgMilliVolts(uint8_t pin) {
+  uint32_t sum = 0;
+  for (int i = 0; i < ADC_AVERAGE_COUNT; i++) {
+    sum += analogReadMilliVolts(pin);
+  }
+  return sum / ADC_AVERAGE_COUNT;
+}
+
+// 采样四路并输出一行 CSV 数据（10Hz）
+void sampleAndPrint() {
+  uint32_t adc2Minus = readAvgMilliVolts(PIN_ADC2_MINUS);
+  uint32_t adc2Plus  = readAvgMilliVolts(PIN_ADC2_PLUS);
+  uint32_t adc1Minus = readAvgMilliVolts(PIN_ADC1_MINUS);
+  uint32_t adc1Plus  = readAvgMilliVolts(PIN_ADC1_PLUS);
+
+  Serial.printf("%lu,%u,%u,%u,%u\n",
+                millis(), adc2Minus, adc2Plus, adc1Minus, adc1Plus);
+}
+
 void setup() {
   // 第一时间：加热器控制脚设为输出并拉低（默认关闭，保证安全）
   pinMode(HEATER_PIN, OUTPUT);
   digitalWrite(HEATER_PIN, LOW);
 
   Serial.begin(115200);
+
+  // 配置 ADC：12 位分辨率，衰减 11dB（量程约 0~3.1V）
+  // 注：实测 "+" 通道电压超过 1.75V，6dB 会削波，故统一用 11dB
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_ADC2_MINUS, ADC_11db);
+  analogSetPinAttenuation(PIN_ADC2_PLUS,  ADC_11db);
+  analogSetPinAttenuation(PIN_ADC1_MINUS, ADC_11db);
+  analogSetPinAttenuation(PIN_ADC1_PLUS,  ADC_11db);
 
   Wire.begin(OLED_SDA, OLED_SCL);
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
@@ -64,8 +104,8 @@ void setup() {
     }
   }
 
-  Serial.println("就绪：发送字符 'H' 开始加热 10 秒");
-  updateDisplay(-1); // 显示空闲状态
+  Serial.println("就绪：发送 'H' 开始加热 10s，并同步以 10Hz 记录四路 ADC");
+  updateDisplay(-1);
 }
 
 void loop() {
@@ -75,13 +115,15 @@ void loop() {
     if (c == 'H' || c == 'h') {
       heating      = true;
       heatStartMs  = millis();   // 重新计时
-      lastShownSec = -1;         // 立即刷新显示
+      lastShownSec = -1;         // 立即刷新 OLED
+      lastSampleMs = 0;          // 立即进行第一次 ADC 采样
       digitalWrite(HEATER_PIN, HIGH);
-      Serial.println("加热开始：GPIO18 拉高，持续 10s");
+      Serial.println("# 加热开始：GPIO18 拉高，持续 10s");
+      Serial.println("# time_ms,adc2_minus_mv,adc2_plus_mv,adc1_minus_mv,adc1_plus_mv");
     }
   }
 
-  // 2) 加热状态机：到时间自动关闭
+  // 2) 加热状态机
   if (heating) {
     unsigned long elapsed = millis() - heatStartMs;
 
@@ -89,14 +131,20 @@ void loop() {
       // 10 秒到，自动回到 LOW
       heating = false;
       digitalWrite(HEATER_PIN, LOW);
-      Serial.println("加热结束：GPIO18 回到 LOW");
-      updateDisplay(-1); // 显示空闲状态
+      Serial.println("# 加热结束：GPIO18 回到 LOW");
+      updateDisplay(-1);
     } else {
-      // 计算剩余秒数（向上取整）
+      // 10Hz 采样四路 ADC 并输出
+      if (millis() - lastSampleMs >= ADC_SAMPLE_INTERVAL_MS) {
+        lastSampleMs = millis();
+        sampleAndPrint();
+      }
+
+      // OLED / 串口每秒刷新一次倒计时
       int remainingSec = (int)((HEAT_DURATION_MS - elapsed + 999) / 1000);
       if (remainingSec != lastShownSec) {
         lastShownSec = remainingSec;
-        Serial.printf("加热中... 剩余 %d s\n", remainingSec);
+        Serial.printf("# 加热中... 剩余 %d s\n", remainingSec);
         updateDisplay(remainingSec);
       }
     }
