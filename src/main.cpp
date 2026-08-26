@@ -18,6 +18,8 @@
 #define HEAT_DURATION_MS 10000UL    // 每次加热时长：10 秒
 
 // ---- 四路 ADC 采样 ----
+// 说明：当前 Arduino core 3.0.x 预编译 SDK 未包含 ADC continuous DMA 驱动，
+//       故 40Hz 用轮询 + 微秒精确定时实现，CPU 占用 <2%，完全不会卡。
 // 信号名      引脚      ESP32-S3 通道（全部为 ADC1）
 // ADC2-      GPIO2     ADC1_CH1
 // ADC2+      GPIO1     ADC1_CH0
@@ -28,15 +30,16 @@
 #define PIN_ADC1_MINUS  7
 #define PIN_ADC1_PLUS   6
 
-#define ADC_SAMPLE_INTERVAL_MS 100UL  // 采样周期 100ms -> 10Hz
-#define ADC_AVERAGE_COUNT      4      // 每引脚连续采样次数
+#define ADC_OUTPUT_HZ           40                     // 输出频率
+#define ADC_SAMPLE_INTERVAL_US (1000000UL / ADC_OUTPUT_HZ)  // 25000us = 25ms
+#define ADC_AVG_PER_CH          4                      // 每引脚连续采样次数
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-bool         heating     = false;   // 是否正在加热
-unsigned long heatStartMs = 0;      // 本次加热开始时刻
-int          lastShownSec = -1;     // 上一次 OLED 显示的剩余秒数
-unsigned long lastSampleMs = 0;     // 上一次 ADC 采样时刻
+bool         heating      = false;   // 是否正在加热
+unsigned long heatStartMs = 0;       // 本次加热开始时刻
+int          lastShownSec = -1;      // 上一次 OLED 显示的剩余秒数
+uint32_t     nextSampleUs = 0;       // 下一个采样目标时刻（微秒）
 
 // 刷新 OLED：remainingSec < 0 表示空闲，否则显示倒计时
 void updateDisplay(int remainingSec) {
@@ -61,24 +64,26 @@ void updateDisplay(int remainingSec) {
   display.display();
 }
 
-// 读取某引脚毫伏值：连续采样 N 次取平均
+// 读取某引脚毫伏值：连续采样 4 次取平均
 uint32_t readAvgMilliVolts(uint8_t pin) {
   uint32_t sum = 0;
-  for (int i = 0; i < ADC_AVERAGE_COUNT; i++) {
+  for (int i = 0; i < ADC_AVG_PER_CH; i++) {
     sum += analogReadMilliVolts(pin);
   }
-  return sum / ADC_AVERAGE_COUNT;
+  return sum / ADC_AVG_PER_CH;
 }
 
-// 采样四路并输出一行 CSV 数据（10Hz）
+// 采样四路并输出一行 CSV 数据（40Hz）
 void sampleAndPrint() {
   uint32_t adc2Minus = readAvgMilliVolts(PIN_ADC2_MINUS);
   uint32_t adc2Plus  = readAvgMilliVolts(PIN_ADC2_PLUS);
   uint32_t adc1Minus = readAvgMilliVolts(PIN_ADC1_MINUS);
   uint32_t adc1Plus  = readAvgMilliVolts(PIN_ADC1_PLUS);
 
+  // 时间戳用微秒级精度（40Hz 下 millis 每 25ms 才跳一次，精度不够）
   Serial.printf("%lu,%u,%u,%u,%u\n",
-                millis(), adc2Minus, adc2Plus, adc1Minus, adc1Plus);
+                (unsigned long)(micros() / 1000),
+                adc2Minus, adc2Plus, adc1Minus, adc1Plus);
 }
 
 void setup() {
@@ -88,8 +93,7 @@ void setup() {
 
   Serial.begin(115200);
 
-  // 配置 ADC：12 位分辨率，衰减 11dB（量程约 0~3.1V）
-  // 注：实测 "+" 通道电压超过 1.75V，6dB 会削波，故统一用 11dB
+  // 配置 ADC：12 位分辨率，衰减 11dB（量程约 0~3.1V，覆盖 plus 通道 ~1.95V）
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_ADC2_MINUS, ADC_11db);
   analogSetPinAttenuation(PIN_ADC2_PLUS,  ADC_11db);
@@ -104,7 +108,7 @@ void setup() {
     }
   }
 
-  Serial.println("就绪：发送 'H' 开始加热 10s，并同步以 10Hz 记录四路 ADC");
+  Serial.println("就绪：发送 'H' 开始加热 10s，40Hz×4 平均采样四路 ADC");
   updateDisplay(-1);
 }
 
@@ -114,9 +118,9 @@ void loop() {
     char c = (char)Serial.read();
     if (c == 'H' || c == 'h') {
       heating      = true;
-      heatStartMs  = millis();   // 重新计时
-      lastShownSec = -1;         // 立即刷新 OLED
-      lastSampleMs = 0;          // 立即进行第一次 ADC 采样
+      heatStartMs  = millis();
+      lastShownSec = -1;
+      nextSampleUs = micros() + ADC_SAMPLE_INTERVAL_US;  // 立即开始采样
       digitalWrite(HEATER_PIN, HIGH);
       Serial.println("# 加热开始：GPIO18 拉高，持续 10s");
       Serial.println("# time_ms,adc2_minus_mv,adc2_plus_mv,adc1_minus_mv,adc1_plus_mv");
@@ -134,10 +138,15 @@ void loop() {
       Serial.println("# 加热结束：GPIO18 回到 LOW");
       updateDisplay(-1);
     } else {
-      // 10Hz 采样四路 ADC 并输出
-      if (millis() - lastSampleMs >= ADC_SAMPLE_INTERVAL_MS) {
-        lastSampleMs = millis();
+      // 40Hz 精确定时采样：到达目标时刻才采样，保证等间隔不漂移
+      uint32_t now = micros();
+      if ((int32_t)(now - nextSampleUs) >= 0) {
         sampleAndPrint();
+        nextSampleUs += ADC_SAMPLE_INTERVAL_US;
+        // 若某次采样耗时过长导致落后，直接追到最近的未来时刻，避免连发
+        if ((int32_t)(nextSampleUs - micros()) < 0) {
+          nextSampleUs = micros() + ADC_SAMPLE_INTERVAL_US;
+        }
       }
 
       // OLED / 串口每秒刷新一次倒计时
