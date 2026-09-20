@@ -3,3 +3,10 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# 归档副本：保留在本地磁盘，不纳入版本库
+backups/
+111/
+
+# 串口监视器 log2file 过滤器的输出
+logs/
